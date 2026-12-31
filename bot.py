@@ -47,10 +47,13 @@ def init_db() -> None:
         conn.execute("CREATE TABLE IF NOT EXISTS users (user_id INTEGER PRIMARY KEY, group_name TEXT NOT NULL)")
         conn.execute("CREATE TABLE IF NOT EXISTS notification_preferences (user_id INTEGER PRIMARY KEY, live_enabled INTEGER NOT NULL DEFAULT 1, forecast_enabled INTEGER NOT NULL DEFAULT 1)")
         conn.execute("CREATE TABLE IF NOT EXISTS deliveries (user_id INTEGER NOT NULL, forecast_date TEXT NOT NULL, group_name TEXT NOT NULL, content TEXT NOT NULL, PRIMARY KEY (user_id, forecast_date, group_name))")
-        conn.execute("CREATE TABLE IF NOT EXISTS live_reports (group_name TEXT PRIMARY KEY, status TEXT NOT NULL, reporter_ids TEXT NOT NULL)")
-        conn.execute("CREATE TABLE IF NOT EXISTS live_report_messages (group_name TEXT NOT NULL, status TEXT NOT NULL, user_id INTEGER NOT NULL, message_id INTEGER NOT NULL, PRIMARY KEY (group_name, status, user_id))")
-        conn.execute("CREATE TABLE IF NOT EXISTS bot_settings (setting TEXT PRIMARY KEY, value TEXT NOT NULL)")
-        conn.execute("CREATE TABLE IF NOT EXISTS report_chat_candidates (chat_id INTEGER PRIMARY KEY, title TEXT NOT NULL)")
+        conn.execute("CREATE TABLE IF NOT EXISTS user_live_reports (group_name TEXT PRIMARY KEY, status TEXT NOT NULL, reporter_ids TEXT NOT NULL)")
+        conn.execute("CREATE TABLE IF NOT EXISTS user_live_report_messages (group_name TEXT NOT NULL, status TEXT NOT NULL, user_id INTEGER NOT NULL, message_id INTEGER NOT NULL, PRIMARY KEY (group_name, status, user_id))")
+        # Remove tables used by the former external-group integration.
+        conn.execute("DROP TABLE IF EXISTS report_chat_candidates")
+        conn.execute("DROP TABLE IF EXISTS bot_settings")
+        conn.execute("DROP TABLE IF EXISTS live_report_messages")
+        conn.execute("DROP TABLE IF EXISTS live_reports")
         columns = {row[1] for row in conn.execute("PRAGMA table_info(users)")}
         if "username" not in columns:
             conn.execute("ALTER TABLE users ADD COLUMN username TEXT")
@@ -131,13 +134,23 @@ def user_list_page(page: int) -> tuple[str, InlineKeyboardMarkup | None]:
             joined_text = "дата невідома"
         lines.append(f"{index}. {nick} — {joined_text}")
 
+    rows = []
     buttons = []
     if page > 0:
         buttons.append(InlineKeyboardButton(text="←", callback_data=f"users_page:{page - 1}"))
     if page + 1 < page_count:
         buttons.append(InlineKeyboardButton(text="→", callback_data=f"users_page:{page + 1}"))
-    keyboard = InlineKeyboardMarkup(inline_keyboard=[buttons]) if buttons else None
+    if buttons:
+        rows.append(buttons)
+    rows.append([InlineKeyboardButton(text="🔢 Перейти до сторінки…", callback_data="users_goto")])
+    keyboard = InlineKeyboardMarkup(inline_keyboard=rows)
     return "\n".join(lines), keyboard
+
+
+def user_list_page_count() -> int:
+    with db() as conn:
+        total = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+    return max(1, (total + 19) // 20)
 
 
 async def send_user_list(message: Message) -> None:
@@ -248,42 +261,29 @@ def for_subgroup(block: str, subgroup: str) -> str:
 
 _broadcast_lock = asyncio.Lock()
 _live_report_lock = asyncio.Lock()
-REPORT_CHAT_URL = "https://t.me/+xIlUFmayJIM1MDNi"
-
-
-def parse_live_reports(text: str) -> list[tuple[str, str]]:
-    """Extract subgroup/state reports such as '5.2 +' and '2.2 - Рогозів'."""
-    found: dict[str, str] = {}
-    patterns = (
-        (re.compile(r"(?<!\d)([1-6]\.[12])\s*([+-])"), False),
-        (re.compile(r"([+-])\s*([1-6]\.[12])(?!\d)"), True),
-    )
-    for pattern, reversed_groups in patterns:
-        for match in pattern.finditer(text):
-            group_name, sign = (match.group(2), match.group(1)) if reversed_groups else match.groups()
-            found[group_name] = "on" if sign == "+" else "off"
-    return list(found.items())
 
 
 def record_live_report(group_name: str, status: str, reporter_id: int) -> tuple[int, bool, list[sqlite3.Row]]:
     with db() as conn:
-        current = conn.execute("SELECT status, reporter_ids FROM live_reports WHERE group_name=?", (group_name,)).fetchone()
+        current = conn.execute("SELECT status, reporter_ids FROM user_live_reports WHERE group_name=?", (group_name,)).fetchone()
         if current and current["status"] == status:
             reporters = set(json.loads(current["reporter_ids"]))
             if reporter_id in reporters:
-                rows = conn.execute("SELECT user_id, message_id FROM live_report_messages WHERE group_name=? AND status=?", (group_name, status)).fetchall()
+                rows = conn.execute("SELECT user_id, message_id FROM user_live_report_messages WHERE group_name=? AND status=?", (group_name, status)).fetchall()
                 return len(reporters), False, rows
             reporters.add(reporter_id)
-            conn.execute("UPDATE live_reports SET reporter_ids=? WHERE group_name=?", (json.dumps(sorted(reporters)), group_name))
-            rows = conn.execute("SELECT user_id, message_id FROM live_report_messages WHERE group_name=? AND status=?", (group_name, status)).fetchall()
+            conn.execute("UPDATE user_live_reports SET reporter_ids=? WHERE group_name=?", (json.dumps(sorted(reporters)), group_name))
+            rows = conn.execute("SELECT user_id, message_id FROM user_live_report_messages WHERE group_name=? AND status=?", (group_name, status)).fetchall()
             return len(reporters), True, rows
 
-        conn.execute("DELETE FROM live_report_messages WHERE group_name=?", (group_name,))
+        conn.execute("DELETE FROM user_live_report_messages WHERE group_name=?", (group_name,))
         conn.execute(
-            "INSERT INTO live_reports(group_name, status, reporter_ids) VALUES (?, ?, ?) "
+            "INSERT INTO user_live_reports(group_name, status, reporter_ids) VALUES (?, ?, ?) "
             "ON CONFLICT(group_name) DO UPDATE SET status=excluded.status, reporter_ids=excluded.reporter_ids",
             (group_name, status, json.dumps([reporter_id])),
         )
+        # A changed state is a new event: send a new message instead of editing
+        # the notification for the previous on/off state.
         return 1, True, []
 
 
@@ -305,8 +305,14 @@ async def publish_live_report(bot: Bot, group_name: str, status: str, count: int
                 sent = await bot.send_message(user_id, text)
                 with db() as conn:
                     conn.execute(
-                        "INSERT OR REPLACE INTO live_report_messages(group_name, status, user_id, message_id) VALUES (?, ?, ?, ?)",
+                        "INSERT OR REPLACE INTO user_live_report_messages(group_name, status, user_id, message_id) VALUES (?, ?, ?, ?)",
                         (group_name, status, user_id, sent.message_id),
+                    )
+            if user_id in existing:
+                with db() as conn:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO user_live_report_messages(group_name, status, user_id, message_id) VALUES (?, ?, ?, ?)",
+                        (group_name, status, user_id, existing[user_id]),
                     )
         except Exception:
             log.exception("Не вдалося оновити повідомлення про стан групи %s для %s", group_name, user_id)
@@ -314,11 +320,11 @@ async def publish_live_report(bot: Bot, group_name: str, status: str, count: int
 
 def format_live_report(group_name: str, status: str, count: int, *, latest: bool = False) -> str:
     verb = "ввімкнули" if status == "on" else "вимкнули"
-    noun = "людина" if count == 1 else "людини" if 2 <= count % 10 <= 4 and not 12 <= count % 100 <= 14 else "людей"
-    reporting_verb = "повідомила" if count == 1 else "повідомили"
+    noun = "користувач" if count == 1 else "користувачі" if 2 <= count % 10 <= 4 and not 12 <= count % 100 <= 14 else "користувачів"
+    reporting_verb = "повідомив" if count == 1 else "повідомили"
     heading = "💡 Останній відомий стан" if latest else "💡 Повідомлення про стан світла"
     return (
-        f"{heading}\n\n{count} {noun} з чату {REPORT_CHAT_URL} {reporting_verb}, "
+        f"{heading}\n\n{count} {noun} {reporting_verb}, "
         f"що світло у групі {group_name} {verb}."
     )
 
@@ -328,7 +334,7 @@ async def send_latest_live_report(bot: Bot, user_id: int, group_name: str | None
         return False
     with db() as conn:
         row = conn.execute(
-            "SELECT status, reporter_ids FROM live_reports WHERE group_name=?",
+            "SELECT status, reporter_ids FROM user_live_reports WHERE group_name=?",
             (group_name,),
         ).fetchone()
     if not row:
@@ -337,7 +343,7 @@ async def send_latest_live_report(bot: Bot, user_id: int, group_name: str | None
     sent = await bot.send_message(user_id, format_live_report(group_name, row["status"], count, latest=True))
     with db() as conn:
         conn.execute(
-            "INSERT OR REPLACE INTO live_report_messages(group_name, status, user_id, message_id) VALUES (?, ?, ?, ?)",
+            "INSERT OR REPLACE INTO user_live_report_messages(group_name, status, user_id, message_id) VALUES (?, ?, ?, ?)",
             (group_name, row["status"], user_id, sent.message_id),
         )
     return True
@@ -432,6 +438,7 @@ async def forecast_worker(bot: Bot) -> None:
 dp = Dispatcher()
 announcement_waiting: set[int] = set()
 announcement_drafts: dict[int, str] = {}
+user_list_waiting: dict[int, tuple[int, int]] = {}
 
 
 def is_admin_user(user) -> bool:
@@ -453,6 +460,32 @@ async def user_list_navigation(callback: CallbackQuery) -> None:
     await callback.answer()
 
 
+@dp.callback_query(F.data == "users_goto")
+async def user_list_goto_prompt(callback: CallbackQuery) -> None:
+    if not callback.message or callback.message.chat.type != "private" or not is_admin_user(callback.from_user):
+        await callback.answer("Ця дія недоступна.", show_alert=True)
+        return
+    user_list_waiting[callback.from_user.id] = (callback.message.chat.id, callback.message.message_id)
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="Скасувати", callback_data="users_goto_cancel")
+    ]])
+    await callback.message.answer(
+        f"Введіть номер сторінки від 1 до {user_list_page_count()}:",
+        reply_markup=keyboard,
+    )
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "users_goto_cancel")
+async def user_list_goto_cancel(callback: CallbackQuery) -> None:
+    if not callback.message or callback.message.chat.type != "private" or not is_admin_user(callback.from_user):
+        await callback.answer("Ця дія недоступна.", show_alert=True)
+        return
+    user_list_waiting.pop(callback.from_user.id, None)
+    await callback.message.edit_text("Перехід скасовано.")
+    await callback.answer()
+
+
 @dp.message(Command("help"))
 async def help_command(message: Message) -> None:
     await message.answer(
@@ -461,6 +494,8 @@ async def help_command(message: Message) -> None:
         "/change_group — змінити свою групу відключень.\n"
         "/live_on — увімкнути повідомлення про фактичні включення та відключення.\n"
         "/live_off — вимкнути повідомлення про фактичні включення та відключення.\n"
+        "/light_on — повідомити, що світло у вашій групі увімкнули.\n"
+        "/light_off — повідомити, що світло у вашій групі вимкнули.\n"
         "/forecast_on — увімкнути повідомлення з прогнозами.\n"
         "/forecast_off — вимкнути повідомлення з прогнозами.\n"
         "/help — показати цю довідку."
@@ -567,80 +602,26 @@ async def notification_commands(message: Message) -> None:
             await message.answer("Не вдалося зараз завантажити прогноз. Перевірю знову автоматично.")
 
 
-@dp.message(Command("bind_reports"))
-async def bind_reports_chat(message: Message) -> None:
+@dp.message(Command("light_on", "light_off"))
+async def report_light_status(message: Message) -> None:
     if message.chat.type != "private":
-        await message.answer("Відкрийте приватний чат із ботом і надішліть /bind_reports там.")
+        await message.answer("Надсилайте звіт у приватному чаті з ботом.")
         return
-    with db() as conn:
-        candidates = conn.execute("SELECT chat_id, title FROM report_chat_candidates ORDER BY title").fetchall()
-    if not candidates:
-        await message.answer(
-            "Поки не бачу жодної групи. Додайте бота до потрібної групи як адміністратора "
-            "і дочекайтеся або надішліть там нове повідомлення, потім повторіть /bind_reports тут."
-        )
+    register_user(message.from_user.id, message.from_user.username)
+    group_name = saved_group(message.from_user.id)
+    if not group_name:
+        await message.answer("Спочатку оберіть свою групу командою /start.")
         return
-    keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=row["title"][:60], callback_data=f"bind_report:{row['chat_id']}")]
-        for row in candidates
-    ])
-    await message.answer("Оберіть групу, з якої надсилати повідомлення про світло:", reply_markup=keyboard)
-
-
-@dp.callback_query(F.data.startswith("bind_report:"))
-async def select_reports_chat(callback: CallbackQuery) -> None:
-    if not callback.message or callback.message.chat.type != "private":
-        await callback.answer("Відкрийте приватний чат із ботом.", show_alert=True)
-        return
-    try:
-        chat_id = int((callback.data or "").split(":", 1)[1])
-        with db() as conn:
-            candidate = conn.execute("SELECT title FROM report_chat_candidates WHERE chat_id=?", (chat_id,)).fetchone()
-        if not candidate:
-            await callback.answer("Групу більше не знайдено. Надішліть /bind_reports ще раз.", show_alert=True)
-            return
-        member = await callback.bot.get_chat_member(chat_id, callback.from_user.id)
-        if member.status not in {"administrator", "creator"}:
-            await callback.answer("Прив'язати групу може лише її адміністратор.", show_alert=True)
-            return
-        bot_member = await callback.bot.get_chat_member(chat_id, (await callback.bot.me()).id)
-        if bot_member.status not in {"administrator", "creator"}:
-            await callback.answer("Спочатку зробіть бота адміністратором цієї групи.", show_alert=True)
-            return
-        with db() as conn:
-            conn.execute(
-                "INSERT INTO bot_settings(setting, value) VALUES ('report_chat_id', ?) "
-                "ON CONFLICT(setting) DO UPDATE SET value=excluded.value",
-                (str(chat_id),),
-            )
-        await callback.message.edit_text(f"✅ Групу «{candidate['title']}» прив'язано. Нові повідомлення про світло оброблятимуться.")
-        await callback.answer("Групу прив'язано.")
-    except Exception:
-        log.exception("Не вдалося прив'язати групу зі списку")
-        await callback.answer("Не вдалося прив'язати групу. Перевірте, що бот у ній адміністратор.", show_alert=True)
-
-
-@dp.message(F.chat.type.in_({"group", "supergroup"}))
-async def receive_live_report(message: Message) -> None:
-    with db() as conn:
-        conn.execute(
-            "INSERT INTO report_chat_candidates(chat_id, title) VALUES (?, ?) "
-            "ON CONFLICT(chat_id) DO UPDATE SET title=excluded.title",
-            (message.chat.id, message.chat.title or f"Група {message.chat.id}"),
-        )
-        row = conn.execute("SELECT value FROM bot_settings WHERE setting='report_chat_id'").fetchone()
-    if not message.text:
-        return
-    if not row or int(row["value"]) != message.chat.id or not message.from_user:
-        return
-    reports = parse_live_reports(message.text or "")
-    if not reports:
-        return
+    command = (message.text or "").split(maxsplit=1)[0].split("@", 1)[0].lstrip("/").casefold()
+    status = "on" if command == "light_on" else "off"
     async with _live_report_lock:
-        for group_name, status in reports:
-            count, changed, previous = record_live_report(group_name, status, message.from_user.id)
-            if changed:
-                await publish_live_report(message.bot, group_name, status, count, previous)
+        count, changed, previous = record_live_report(group_name, status, message.from_user.id)
+        if changed:
+            await publish_live_report(message.bot, group_name, status, count, previous)
+    if changed:
+        await message.answer("✅ Дякую, ваш звіт враховано. Користувачів вашої групи сповіщено.")
+    else:
+        await message.answer("ℹ️ Ваш звіт про цей стан уже врахований.")
 
 
 @dp.message(CommandStart())
@@ -676,6 +657,30 @@ async def change_group(message: Message) -> None:
 @dp.message(F.text)
 async def receive_group(message: Message) -> None:
     value = message.text.strip()
+    if (
+        message.chat.type == "private"
+        and is_admin_user(message.from_user)
+        and message.from_user.id in user_list_waiting
+    ):
+        try:
+            page = int(value)
+        except ValueError:
+            await message.answer("Введіть номер сторінки цифрами або натисніть «Скасувати».")
+            return
+        page_count = user_list_page_count()
+        if not 1 <= page <= page_count:
+            await message.answer(f"Введіть номер від 1 до {page_count}.")
+            return
+        chat_id, list_message_id = user_list_waiting.pop(message.from_user.id)
+        text, keyboard = user_list_page(page - 1)
+        await message.bot.edit_message_text(
+            text,
+            chat_id=chat_id,
+            message_id=list_message_id,
+            parse_mode=ParseMode.HTML,
+            reply_markup=keyboard,
+        )
+        return
     if (
         message.chat.type == "private"
         and is_admin_user(message.from_user)
@@ -727,6 +732,8 @@ async def main() -> None:
                 BotCommand(command="start", description="Почати роботу з ботом"),
                 BotCommand(command="help", description="Показати доступні команди"),
                 BotCommand(command="change_group", description="Змінити свою групу"),
+                BotCommand(command="light_on", description="Повідомити, що світло увімкнули"),
+                BotCommand(command="light_off", description="Повідомити, що світло вимкнули"),
             BotCommand(command="live_off", description="Вимкнути сповіщення про фактичний стан"),
             BotCommand(command="live_on", description="Увімкнути сповіщення про фактичний стан"),
             BotCommand(command="forecast_off", description="Вимкнути сповіщення прогнозів"),
